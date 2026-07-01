@@ -19,6 +19,7 @@ pub struct AggregateArgs {
     pub compute: Vec<String>,
     pub group_by: Vec<String>,
     pub limit: i32,
+    pub index: Vec<String>,
     pub storage: Option<String>,
     pub sort: String,
 }
@@ -120,6 +121,7 @@ fn build_aggregate_body(
     computes: Vec<String>,
     group_bys: Vec<String>,
     limit: i32,
+    index: Vec<String>,
     storage: Option<String>,
     sort: &str,
 ) -> Result<serde_json::Value> {
@@ -130,6 +132,9 @@ fn build_aggregate_body(
         "from": from_ms.to_string(),
         "to": to_ms.to_string()
     });
+    if !index.is_empty() {
+        filter["indexes"] = serde_json::json!(index);
+    }
     if let Some(tier) = storage_tier {
         filter["storage_tier"] = serde_json::Value::String(tier);
     }
@@ -184,6 +189,7 @@ pub async fn search(
     limit: i32,
     sort: String,
     storage: Option<String>,
+    index: Vec<String>,
 ) -> Result<()> {
     let api = crate::make_api!(LogsAPI, cfg);
 
@@ -196,6 +202,9 @@ pub async fn search(
         .query(query)
         .from(from_ms.to_string())
         .to(to_ms.to_string());
+    if !index.is_empty() {
+        filter = filter.indexes(index);
+    }
     if let Some(tier) = storage_tier {
         filter = filter.storage_tier(tier);
     }
@@ -250,8 +259,9 @@ pub async fn list(
     limit: i32,
     sort: String,
     storage: Option<String>,
+    index: Vec<String>,
 ) -> Result<()> {
-    search(cfg, query, from, to, limit, sort, storage).await
+    search(cfg, query, from, to, limit, sort, storage, index).await
 }
 
 /// Alias for `search` with the same interface.
@@ -263,8 +273,9 @@ pub async fn query(
     limit: i32,
     sort: String,
     storage: Option<String>,
+    index: Vec<String>,
 ) -> Result<()> {
-    search(cfg, query, from, to, limit, sort, storage).await
+    search(cfg, query, from, to, limit, sort, storage, index).await
 }
 
 pub async fn aggregate(cfg: &Config, args: AggregateArgs) -> Result<()> {
@@ -275,6 +286,7 @@ pub async fn aggregate(cfg: &Config, args: AggregateArgs) -> Result<()> {
         mut compute,
         group_by,
         limit,
+        index,
         storage,
         sort,
     } = args;
@@ -284,7 +296,7 @@ pub async fn aggregate(cfg: &Config, args: AggregateArgs) -> Result<()> {
     let from_ms = util::parse_time_to_unix_millis(&from)?;
     let to_ms = util::parse_time_to_unix_millis(&to)?;
     let body = build_aggregate_body(
-        query, from_ms, to_ms, compute, group_by, limit, storage, &sort,
+        query, from_ms, to_ms, compute, group_by, limit, index, storage, &sort,
     )?;
     let data = client::raw_post(cfg, "/api/v2/logs/analytics/aggregate", body).await?;
     formatter::output(cfg, &data)?;
@@ -422,6 +434,7 @@ mod tests {
             vec!["avg(@duration)".into()],
             vec!["service".into()],
             3,
+            vec![],
             Some("flex".into()),
             "count",
         )
@@ -462,6 +475,7 @@ mod tests {
             vec!["count".into()],
             vec![],
             10,
+            vec![],
             None,
             "count",
         )
@@ -495,6 +509,7 @@ mod tests {
             ],
             vec![],
             10,
+            vec![],
             None,
             "count",
         )
@@ -526,6 +541,7 @@ mod tests {
             vec!["count".into()],
             vec!["service".into(), "status".into()],
             5,
+            vec![],
             None,
             "count",
         )
@@ -585,6 +601,7 @@ mod tests {
             vec!["count".into()],
             vec!["host".into()],
             10,
+            vec![],
             None,
             "pc95",
         )
@@ -609,12 +626,34 @@ mod tests {
             vec!["count".into()],
             vec![],
             10,
+            vec![],
             None,
             "pc95",
         )
         .unwrap();
 
         assert!(body.get("group_by").is_none());
+    }
+
+    #[test]
+    fn test_build_aggregate_body_includes_indexes() {
+        let body = build_aggregate_body(
+            "*".into(),
+            1,
+            2,
+            vec!["count".into()],
+            vec![],
+            10,
+            vec!["main".into(), "web".into()],
+            None,
+            "count",
+        )
+        .unwrap();
+
+        assert_eq!(
+            body["filter"]["indexes"],
+            serde_json::json!(["main", "web"])
+        );
     }
 
     #[test]
@@ -666,9 +705,46 @@ mod tests {
             10,
             "-timestamp".into(),
             None,
+            vec![],
         )
         .await;
         assert!(result.is_ok(), "logs search failed: {:?}", result.err());
+        cleanup_env();
+    }
+
+    #[tokio::test]
+    async fn test_logs_search_with_indexes() {
+        let _lock = lock_env().await;
+        let mut server = mockito::Server::new_async().await;
+        let cfg = test_config(&server.url());
+        let _mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .match_query(mockito::Matcher::Any)
+            .match_body(mockito::Matcher::Regex(
+                r#""indexes":\["main","web"\]"#.to_string(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"data": [], "meta": {"page": {}}}"#)
+            .create_async()
+            .await;
+
+        let result = super::search(
+            &cfg,
+            "*".into(),
+            "1h".into(),
+            "now".into(),
+            10,
+            "-timestamp".into(),
+            None,
+            vec!["main".into(), "web".into()],
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "logs search with indexes failed: {:?}",
+            result.err()
+        );
         cleanup_env();
     }
 
@@ -702,6 +778,7 @@ mod tests {
             10,
             "-timestamp".into(),
             None,
+            vec![],
         )
         .await;
         assert!(result.is_ok(), "logs search should work with OAuth");
@@ -724,6 +801,7 @@ mod tests {
                 compute: vec!["count".into()],
                 group_by: vec![],
                 limit: 10,
+                index: vec![],
                 storage: None,
                 sort: "count".into(),
             },
@@ -751,6 +829,7 @@ mod tests {
                 ),
                 group_by: vec!["service".into(), "status".into()],
                 limit: 10,
+                index: vec![],
                 storage: None,
                 sort: "count".into(),
             },
@@ -779,6 +858,7 @@ mod tests {
             10,
             "-timestamp".into(),
             Some("flex".into()),
+            vec![],
         )
         .await;
         assert!(
@@ -804,6 +884,7 @@ mod tests {
             10,
             "-timestamp".into(),
             Some("online-archives".into()),
+            vec![],
         )
         .await;
         assert!(
@@ -828,6 +909,7 @@ mod tests {
             10,
             "-timestamp".into(),
             Some("invalid-tier".into()),
+            vec![],
         )
         .await;
         assert!(
@@ -860,6 +942,7 @@ mod tests {
                 compute: vec!["count".into()],
                 group_by: vec![],
                 limit: 10,
+                index: vec![],
                 storage: Some("flex".into()),
                 sort: "count".into(),
             },
